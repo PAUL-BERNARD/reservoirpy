@@ -68,6 +68,7 @@ import jax
 import jax.numpy as jnp
 
 from reservoirpy.type import (
+    MultiTimeseries,
     NodeInput,
     State,
     Timeseries,
@@ -87,6 +88,7 @@ from ..utils.data_validation import (
     check_timestep,
     filter_nan_targets,
 )
+from ._compile import call_compiled
 
 
 class Node(NNode, ABC):
@@ -105,6 +107,9 @@ class Node(NNode, ABC):
     state: State
     #: Optional name of the Node.
     name: Optional[str] = None
+
+    # Attributes that are not accessible from the compiled methods (_step, _run)
+    _runtime_attributes = ("state",)
 
     @abstractmethod
     def initialize(
@@ -154,7 +159,7 @@ class Node(NNode, ABC):
         if not self.initialized:
             self.initialize(x)
 
-        new_state = self._step(self.state, x)
+        new_state = call_compiled(self, "_step", self.state, x)
 
         self.state = new_state
         return new_state["out"]
@@ -170,6 +175,10 @@ class Node(NNode, ABC):
         new_state, output = jax.lax.scan(split(self._step), state, x)
 
         return new_state, output
+
+    def _run_batch(self, state: State, x: MultiTimeseries) -> tuple[State, MultiTimeseries]:
+        """Run each timeseries of an array from the same initial state. Returns the final state of each of them."""
+        return jax.lax.map(partial(self._run, state), x)
 
     def run(self, x: Optional[NodeInput] = None, iters: Optional[int] = None, workers=1) -> NodeInput:
         """Run the Node on a sequence of data.
@@ -206,12 +215,11 @@ class Node(NNode, ABC):
 
         if is_multiseries(x):
             if isinstance(x, Sequence):
-                output = [self._run(initial_state, x_series) for x_series in x]
+                output = [call_compiled(self, "_run", initial_state, x_series) for x_series in x]
                 states, result = zip(*output)
                 final_state = states[-1]
             else:
-                output = jax.lax.map(partial(self._run, initial_state), x)
-                states, result = output
+                states, result = call_compiled(self, "_run_batch", initial_state, x)
                 # take the final state from the last timeseries run
                 final_state = {key: val[-1] for key, val in states.items()}
 
@@ -220,7 +228,7 @@ class Node(NNode, ABC):
             else:
                 result = list(result)
         else:
-            final_state, result = self._run(initial_state, x)
+            final_state, result = call_compiled(self, "_run", initial_state, x)
 
         self.state = final_state
         return result

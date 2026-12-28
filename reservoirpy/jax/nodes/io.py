@@ -1,10 +1,8 @@
 # Licence: MIT License
 # Copyright: Xavier Hinaut (2018) <xavier.hinaut@inria.fr>
 
-from functools import partial
 from typing import Optional, Sequence, Union
 
-import jax
 import jax.numpy as jnp
 
 from ..node import Node
@@ -56,7 +54,6 @@ class Input(Node):
         self.state = {"out": jnp.zeros((self.output_dim,))}
         self.initialized = True
 
-    @partial(jax.jit, static_argnums=(0,))
     def _step(self, state: State, x: Timestep) -> State:
         return {"out": x}
 
@@ -109,7 +106,6 @@ class Output(Node):
         self.state = {"out": jnp.zeros((self.output_dim,))}
         self.initialized = True
 
-    @partial(jax.jit, static_argnums=(0,))
     def _step(self, state: State, x: Timestep) -> State:
         return {"out": x}
 

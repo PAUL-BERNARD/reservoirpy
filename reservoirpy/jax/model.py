@@ -61,7 +61,6 @@ a :py:class:`Model`.
 # Copyright: Xavier Hinaut (2018) <xavier.hinaut@inria.fr>
 
 from collections import defaultdict
-from functools import partial
 from typing import Mapping, Optional, Sequence, Union
 
 import jax
@@ -95,6 +94,7 @@ from ..utils.model_utils import (
     mapping_iterator,
     unfold_mapping,
 )
+from ._compile import call_compiled
 from .node import Node
 from .type import (
     FeedbackBuffers,
@@ -154,6 +154,9 @@ class Model(NumpyModel):
     is_parallel: bool
     #: If True, the model and its Nodes has been initialized.
     initialized: bool
+
+    # Attributes that are not accessible from the compiled methods (_step, _run)
+    _runtime_attributes = ("feedback_buffers", "pseudo_execution_order")
 
     def __init__(
         self,
@@ -252,10 +255,8 @@ class Model(NumpyModel):
 
         self.feedback_buffers = {(p, d, c): jnp.zeros((d, p.output_dim)) for p, d, c in self.edges if d > 0}
 
-        # TODO: Jax compilation
         self.initialized = True
 
-    @partial(jax.jit, static_argnums=(0,))
     def _step(
         self,
         state: tuple[FeedbackBuffers, Mapping[Node, State]],
@@ -308,7 +309,7 @@ class Model(NumpyModel):
 
         state = {node: node.state for node in self.nodes}
         buffers = self.feedback_buffers
-        new_buffers, new_state = self._step((buffers, state), x_mapping)
+        new_buffers, new_state = call_compiled(self, "_step", (buffers, state), x_mapping)
 
         for node in new_state:
             node.state = new_state[node]
@@ -372,7 +373,8 @@ class Model(NumpyModel):
             iterable_x = unfold_mapping(x_mapping)
 
             p_output = Parallel(n_jobs=workers, require="sharedmem")(
-                delayed(self._run)((previous_buffers, previous_states), timeseries) for timeseries in iterable_x
+                delayed(call_compiled)(self, "_run", (previous_buffers, previous_states), timeseries)
+                for timeseries in iterable_x
             )
             new_model_states, output = zip(*p_output)
             new_buffers, new_state = new_model_states[-1]
@@ -381,7 +383,9 @@ class Model(NumpyModel):
                     result[node].append(o[node])
 
         else:
-            (new_buffers, new_state), result = self._run((previous_buffers, previous_states), x_mapping)
+            (new_buffers, new_state), result = call_compiled(
+                self, "_run", (previous_buffers, previous_states), x_mapping
+            )
 
         for node in new_state:
             node.state = new_state[node]

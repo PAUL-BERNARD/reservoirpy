@@ -114,6 +114,14 @@ evolve over time, then it should probably be in the ``state``, or be part of the
 - No external calls or side effects: printing, reading/writing files, and such are prohibited, as their usage can lead
 to unexpected consequences.
 
+.. note::
+
+    With the Jax backend (:py:mod:`reservoirpy.jax`), ``_step`` and ``_run`` are compiled automatically: there is no need
+    to decorate them with ``jax.jit``. The arrays found in the attributes of ``self`` can change freely between two calls
+    (after training for example). Changing any other attribute (``self.lr = 0.5``) is also possible, but compiles the
+    method again. As for any function compiled by Jax, use ``jax.numpy`` instead of ``numpy``, and avoid conditions on
+    the values of the arrays.
+
 (optional) :py:meth:`~.Node._run`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

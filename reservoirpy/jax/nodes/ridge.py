@@ -1,7 +1,6 @@
 # Licence: MIT License
 # Copyright: Xavier Hinaut (2018) <xavier.hinaut@inria.fr>
 
-from functools import partial
 from typing import Callable, Iterable, Literal, Optional, Union
 
 import jax
@@ -10,7 +9,15 @@ from scipy import linalg
 
 from ...utils.data_validation import filter_nan_targets
 from ..node import ParallelNode
-from ..type import NodeInput, State, Timeseries, Timestep, Weights, is_array, is_multiseries
+from ..type import (
+    NodeInput,
+    State,
+    Timeseries,
+    Timestep,
+    Weights,
+    is_array,
+    is_multiseries,
+)
 
 
 class Ridge(ParallelNode):
@@ -175,7 +182,6 @@ class Ridge(ParallelNode):
 
         self.initialized = True
 
-    @partial(jax.jit, static_argnums=(0,))
     def _step(self, state: State, x: Timestep) -> State:
         return {"out": x @ self.Wout + self.bias}
 

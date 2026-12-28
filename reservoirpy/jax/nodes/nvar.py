@@ -2,7 +2,6 @@
 # Copyright: Xavier Hinaut (2018) <xavier.hinaut@inria.fr>
 
 import itertools as it
-from functools import partial
 from math import comb
 from typing import Optional, Union
 
@@ -167,7 +166,6 @@ class NVAR(Node):
         }
         self.initialized = True
 
-    @partial(jax.jit, static_argnums=(0,))
     def _step(self, state: State, x: Timestep) -> State:
         store = state["store"]
         strides = self.strides

@@ -1,10 +1,8 @@
 # Licence: MIT License
 # Copyright: Xavier Hinaut (2018) <xavier.hinaut@inria.fr>
 
-from functools import partial
 from typing import Callable, Optional, Union
 
-import jax
 import jax.numpy as jnp
 
 from ..mat_gen import zeros
@@ -121,7 +119,6 @@ class LMS(OnlineNode):
         out = x @ self.Wout + self.bias
         return {"out": out[-1]}, out  # (len, in) @ (in, out) + (out,)
 
-    @partial(jax.jit, static_argnums=(0,))
     def _step(self, state: State, x: Timestep) -> State:
         return {"out": x @ self.Wout + self.bias}  # (in, ) @ (in, out) + (out,)
 

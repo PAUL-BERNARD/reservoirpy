@@ -1,7 +1,6 @@
 # Licence: MIT License
 # Copyright: Xavier Hinaut (2018) <xavier.hinaut@inria.fr>
 
-from functools import partial
 from typing import Callable, Optional, Union
 
 import jax
@@ -134,7 +133,6 @@ class RLS(OnlineNode):
         out = x @ self.Wout + self.bias  # (len, in) @ (in, out) + (out,)
         return {"out": out[-1]}, out
 
-    @partial(jax.jit, static_argnums=(0,))
     def _step(self, state: State, x: Timestep) -> State:
         return {"out": x @ self.Wout + self.bias}  # (in, ) @ (in, out) + (out,)
 
@@ -152,7 +150,7 @@ class RLS(OnlineNode):
         if isinstance(self.bias, Callable):
             self.bias = self.bias(self.output_dim)
         self.P = jnp.eye(self.input_dim) / self.alpha
-        self.S = 0
+        self.S = jnp.zeros(())
         self.state = {"out": jnp.zeros((self.output_dim,))}
 
         self.initialized = True
@@ -175,7 +173,7 @@ class RLS(OnlineNode):
         bias: Weights = self.bias
         P: jax.Array = self.P
         forgetting: float = self.forgetting
-        S: float = self.S
+        S: jax.Array = self.S
 
         Px = P @ x  # (in,)
         dP = -jnp.outer(Px, Px) / (forgetting + x @ Px)  # (in, in)

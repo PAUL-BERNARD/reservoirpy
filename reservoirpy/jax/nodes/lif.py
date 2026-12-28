@@ -195,7 +195,6 @@ class LIF(Node):
             )
         self.input_dim = Win.shape[-1] if is_array(Win) else input_dim
 
-    @partial(jax.jit, static_argnums=(0,))
     def _step(self, state: State, x: Timestep):
         v = state["internal"].copy()
         threshold = self.threshold

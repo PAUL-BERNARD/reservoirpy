@@ -4,7 +4,6 @@
 from functools import partial
 from typing import Callable, Optional, Union
 
-import jax
 import jax.numpy as jnp
 
 from ...type import NodeInput, State, Timeseries, Timestep
@@ -43,7 +42,6 @@ class F(Node):
         self.state = {"out": jnp.zeros((self.output_dim,))}
         self.initialized = True
 
-    @partial(jax.jit, static_argnums=(0,))
     def _step(self, state: State, x: Timestep) -> State:
         return {"out": self.f(x)}
 
