@@ -107,6 +107,7 @@ from .type import (
     get_data_dimension,
     is_multiseries,
 )
+from .utils import scan
 
 
 class Model(NumpyModel):
@@ -332,7 +333,7 @@ class Model(NumpyModel):
             return step_func
 
         # "online" run: step by step
-        (buffers, new_state), output_timeseries = jax.lax.scan(split(self._step), state, x)
+        (buffers, new_state), output_timeseries = scan(split(self._step), state, x)
 
         return (buffers, new_state), output_timeseries
 

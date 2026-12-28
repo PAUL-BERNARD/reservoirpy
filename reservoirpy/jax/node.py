@@ -66,6 +66,7 @@ from typing import Iterable, Optional, Sequence, Union
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from reservoirpy.type import (
     NodeInput,
@@ -87,6 +88,7 @@ from ..utils.data_validation import (
     check_timestep,
     filter_nan_targets,
 )
+from .utils import scan
 
 
 class Node(NNode, ABC):
@@ -167,7 +169,7 @@ class Node(NNode, ABC):
 
             return step_func
 
-        new_state, output = jax.lax.scan(split(self._step), state, x)
+        new_state, output = scan(split(self._step), state, x)
 
         return new_state, output
 
@@ -519,7 +521,11 @@ class ParallelNode(NParallelNode, TrainableNode, ABC):
 
         # Single timeseries
         else:
-            results = jax.tree.map(partial(jnp.expand_dims, axis=0), self.worker(x[warmup:], y[warmup:]))
+            # NumPy results stay on the CPU
+            results = jax.tree.map(
+                lambda r: r[None] if isinstance(r, jax.Array) else np.asarray(r)[None],
+                self.worker(x[warmup:], y[warmup:]),
+            )
 
         self.master(results)
 

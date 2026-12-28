@@ -6,11 +6,20 @@ from typing import Callable, Iterable, Literal, Optional, Union
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from scipy import linalg
 
 from ...utils.data_validation import filter_nan_targets
 from ..node import ParallelNode
-from ..type import NodeInput, State, Timeseries, Timestep, Weights, is_array, is_multiseries
+from ..type import (
+    NodeInput,
+    State,
+    Timeseries,
+    Timestep,
+    Weights,
+    is_array,
+    is_multiseries,
+)
 
 
 class Ridge(ParallelNode):
@@ -196,8 +205,13 @@ class Ridge(ParallelNode):
     def worker(self, x: Timeseries, y: Timeseries):
         if self.solver != "normal":
             return x, y
-        x_sum = jnp.sum(x, axis=0)
-        y_sum = jnp.sum(y, axis=0)
+        if not isinstance(x, jax.core.Tracer):
+            # On the CPU, even if the data is on the GPU: XLA takes several seconds to compile (tune) this matrix product
+            # for each new shape, and its result is less accurate.
+            x = np.asarray(x)
+            y = np.asarray(y, dtype=np.result_type(x, np.float32))
+        x_sum = x.sum(axis=0)
+        y_sum = y.sum(axis=0)
         sample_size = x.shape[0]
         XXT = x.T @ x
         YXT = x.T @ y
@@ -215,28 +229,28 @@ class Ridge(ParallelNode):
         self.bias = bias
 
     def _fit_from_accumulated_sums_centered_after(self, generator: Iterable):
-        xxt, yxt, x_sum, y_sum, sample_size = generator
-        XXT = jnp.sum(xxt, axis=0)
-        YXT = jnp.sum(yxt, axis=0)
-        X_sum = jnp.sum(x_sum, axis=0)
-        Y_sum = jnp.sum(y_sum, axis=0)
-        total_samples = jnp.sum(sample_size)
-        ridge_In = self.ridge * jnp.eye(self.input_dim)
+        # In NumPy: the system is solved on the CPU, and these small operations would take longer to compile than to run
+        *sums, sample_size = generator
+        dtype = jnp.result_type(float)  # the data may be integers
+        XXT, YXT, X_sum, Y_sum = [np.sum(np.asarray(values, dtype=dtype), axis=0) for values in sums]
+        total_samples = int(np.sum(sample_size))
 
         if self.fit_bias:
             X_means = X_sum / total_samples
             Y_means = Y_sum / total_samples
-            XXT -= total_samples * jnp.outer(X_means, X_means)
-            YXT -= total_samples * jnp.outer(X_means, Y_means)
+            XXT -= total_samples * np.outer(X_means, X_means)
+            YXT -= total_samples * np.outer(X_means, Y_means)
 
-        Wout = linalg.solve(XXT + ridge_In, YXT, assume_a="sym")
+        XXT[np.diag_indices_from(XXT)] += self.ridge
+
+        Wout = linalg.solve(XXT, YXT, assume_a="sym")
 
         if self.fit_bias:
             bias = Y_means - X_means @ Wout
         else:
-            bias = jnp.zeros((self.output_dim,))
+            bias = np.zeros((self.output_dim,), dtype=Wout.dtype)
 
-        return Wout, bias
+        return jnp.asarray(Wout), jnp.asarray(bias)
 
     def _fit_from_all_samples_centered_before(self, generator: Iterable):
         # one timeseries (see fit), stacked as by jax.vmap

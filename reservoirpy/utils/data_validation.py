@@ -159,4 +159,6 @@ def filter_nan_targets(x: NodeInput, y: Optional[NodeInput]) -> tuple[NodeInput,
         )
     else:
         non_nan_idx = ~np.any(np.isnan(y), axis=-1)
+        if np.all(non_nan_idx):
+            return x, y  # avoid copying the data
         return x[non_nan_idx], y[non_nan_idx]
