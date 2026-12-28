@@ -483,6 +483,14 @@ class ParallelNode(NParallelNode, TrainableNode, ABC):
     :py:meth:`~.ParallelNode.master` and :py:meth:`~.ParallelNode.worker`.
     """
 
+    @property
+    def is_worker_additive(self) -> bool:
+        """True if the result of ``worker`` on a timeseries is the sum of its results on the parts of this timeseries.
+
+        Models can then train the node on long timeseries without storing all of its inputs at once.
+        """
+        return False
+
     @abstractmethod
     def worker(self, x: Timeseries, y: Optional[Timeseries]):
         ...  # pragma: no cover

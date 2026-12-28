@@ -60,6 +60,7 @@ a :py:class:`Model`.
 # Licence: MIT License
 # Copyright: Xavier Hinaut (2018) <xavier.hinaut@inria.fr>
 
+import operator
 from collections import defaultdict
 from functools import partial
 from typing import Mapping, Optional, Sequence, Union
@@ -73,7 +74,11 @@ from ..model import Model as NumpyModel
 from ..node import OnlineNode as NOnlineNode
 from ..node import ParallelNode as NParallelNode
 from ..node import TrainableNode as NTrainableNode
-from ..utils.data_validation import check_model_input, check_model_timestep
+from ..utils.data_validation import (
+    check_model_input,
+    check_model_timestep,
+    filter_nan_targets,
+)
 from ..utils.graphflow import (
     find_indirect_children,
     find_indirect_parents,
@@ -95,7 +100,7 @@ from ..utils.model_utils import (
     mapping_iterator,
     unfold_mapping,
 )
-from .node import Node
+from .node import Node, ParallelNode
 from .type import (
     FeedbackBuffers,
     ModelInput,
@@ -108,6 +113,9 @@ from .type import (
     is_multiseries,
 )
 from .utils import scan
+
+# Model.fit processes timeseries by chunks when the activity of a node would take more memory than this, in bytes
+MAX_FIT_MEMORY = 2**29
 
 
 class Model(NumpyModel):
@@ -328,7 +336,8 @@ class Model(NumpyModel):
         def split(func):
             def step_func(state, x):
                 out = func(state, x)
-                return out, {node: node_state["out"] for node, node_state in out[1].items()}
+                # only the outputs: the activity of all the nodes may take a lot of memory
+                return out, {node: out[1][node]["out"] for node in self.outputs}
 
             return step_func
 
@@ -550,6 +559,11 @@ class Model(NumpyModel):
         pseudo_edges = [edge for edge in self.edges if edge[0] not in y_map]
         self.pseudo_execution_order = topological_sort(self.nodes, pseudo_edges, inputs=pseudo_inputs)
 
+        chunk_length = self._fit_chunk_length(x_map, y_map)
+        if chunk_length is not None:
+            self._fit_by_chunks(x_map, y_map, warmup, chunk_length)
+            return self
+
         for node in self.pseudo_execution_order:
             inputs: list[NodeInput] = []
             if node in x_map:
@@ -571,6 +585,70 @@ class Model(NumpyModel):
                 result[node] = node.run(node_input, workers=workers)
 
         return self
+
+    def _fit_chunk_length(self, x: Mapping[Node, NodeInput], y: Mapping[Node, NodeInput]) -> Optional[int]:
+        """Number of timesteps per chunk to use in ``fit``, or None if the timeseries doesn't have to be split."""
+        if not x or is_multiseries(x):
+            return None
+        if len({len(series) for series in (*x.values(), *y.values())}) != 1:
+            return None  # let the usual path raise the error
+        for node in self.nodes:
+            if isinstance(node, NTrainableNode):
+                if not (isinstance(node, ParallelNode) and node.is_worker_additive and node in y):
+                    return None
+            elif not isinstance(node, Node):
+                return None
+
+        n_timesteps = len(next(iter(x.values())))
+        largest_dim = max(max(node.input_dim or 0, node.output_dim or 0) for node in self.nodes)
+        chunk_length = max(1, MAX_FIT_MEMORY // (max(largest_dim, 1) * jnp.ones(()).dtype.itemsize))
+        return chunk_length if chunk_length < n_timesteps else None
+
+    def _fit_by_chunks(
+        self,
+        x: Mapping[Node, Timeseries],
+        y: Mapping[Node, Timeseries],
+        warmup: int,
+        chunk_length: int,
+    ):
+        """Same as ``fit`` on a single timeseries, without storing the activity of the nodes for all the timesteps."""
+
+        def compiled(func):
+            # a new function for each fit, compiled with the current parameters of the nodes
+            return jax.jit(lambda *args: func(*args))
+
+        runs = {node: compiled(node._run) for node in self.nodes if not isinstance(node, NTrainableNode)}
+        remaining_warmup = {node: warmup for node in self.trainable_nodes}
+        totals = {}
+
+        n_timesteps = len(next(iter(x.values())))
+        for start in range(0, n_timesteps, chunk_length):
+            chunk = slice(start, start + chunk_length)
+            # the targets replace the outputs of the trained nodes
+            result = {node: target[chunk] for node, target in y.items()}
+
+            for node in self.pseudo_execution_order:
+                inputs = [x[node][chunk]] if node in x else []
+                inputs += [result[parent] for parent in self.parents[node]]
+                for (p, d, c), buffer in self.feedback_buffers.items():
+                    if c == node:
+                        self.feedback_buffers[(p, d, c)], data = data_from_buffer(buffer, result[p])
+                        inputs.append(data)
+                node_input = join_data(*inputs)
+
+                if node in runs:
+                    node.state, result[node] = runs[node](node.state, node_input)
+                else:
+                    # as in ParallelNode.fit, NaN targets don't count in the warmup
+                    node_input, target = filter_nan_targets(node_input, result[node])
+                    discarded = min(remaining_warmup[node], len(node_input))
+                    remaining_warmup[node] -= discarded
+                    sums = node.worker(node_input[discarded:], target[discarded:])
+                    totals[node] = jax.tree.map(operator.add, totals[node], sums) if node in totals else sums
+
+        for node, total in totals.items():
+            # as for one timeseries
+            node.master(jax.tree.map(lambda value: np.asarray(value)[None], total))
 
     def reset(self) -> tuple[dict[Node, State], FeedbackBuffers]:
         """Reset all Node states and buffers in the Model.

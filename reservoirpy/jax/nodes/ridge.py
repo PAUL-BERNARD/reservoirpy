@@ -202,6 +202,10 @@ class Ridge(ParallelNode):
             warmup = 0
         return super().fit(x, y, warmup=warmup, workers=workers)
 
+    @property
+    def is_worker_additive(self) -> bool:
+        return self.solver == "normal"
+
     def worker(self, x: Timeseries, y: Timeseries):
         if self.solver != "normal":
             return x, y
