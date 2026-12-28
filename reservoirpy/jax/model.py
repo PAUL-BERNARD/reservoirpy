@@ -31,6 +31,7 @@ a :py:class:`Model`.
       ~Model.step
       ~Model.run
       ~Model.predict
+      ~Model.forecast
       ~Model.fit
       ~Model.partial_fit
 
@@ -72,7 +73,11 @@ from ..model import Model as NumpyModel
 from ..node import OnlineNode as NOnlineNode
 from ..node import ParallelNode as NParallelNode
 from ..node import TrainableNode as NTrainableNode
-from ..utils.data_validation import check_model_input, check_model_timestep
+from ..utils.data_validation import (
+    check_model_input,
+    check_model_timestep,
+    check_timestep,
+)
 from ..utils.graphflow import (
     find_indirect_children,
     find_indirect_parents,
@@ -416,6 +421,82 @@ class Model(NumpyModel):
             A sequence of output vectors. If the model has multiple outputs, a mapping is returned instead.
         """
         return self.run(x=x, iters=iters, workers=workers)
+
+    def _forecast(
+        self,
+        state: tuple[FeedbackBuffers, Mapping[Node, State]],
+        x: Timestep,
+        steps: jax.Array,
+    ) -> tuple[tuple[FeedbackBuffers, Mapping[Node, State]], Timeseries]:
+        def step(carry, _):
+            state, x = carry
+            state = self._step(state, map_input(self, x))
+            y = state[1][self.outputs[0]]["out"]
+            return (state, y), y
+
+        (state, _), output_timeseries = jax.lax.scan(step, (state, x), steps)
+
+        return state, output_timeseries
+
+    def forecast(self, x: Timestep, iters: int) -> Timeseries:
+        """Run the model on its own predictions: each output is used as the next input.
+
+        This gives the same result as the following loop, but the whole loop is compiled:
+
+        .. code-block:: python
+
+            for i in range(iters):
+                x = model(x)
+                outputs[i] = x
+
+        The model must have been trained (or initialized), have only one output, and predict a vector of the same
+        dimension as its input.
+
+        Parameters
+        ----------
+        x : array of shape (input_dim,)
+            First input of the model.
+        iters : int
+            Number of timesteps to predict.
+
+        Returns
+        -------
+        array of shape (iters, output_dim)
+            The predictions.
+
+        Example
+        -------
+        >>> model = ESN(units=100, ridge=1e-6).fit(x_train[:-1], x_train[1:])
+        >>> predictions = model.forecast(x_train[-1], iters=200)
+        """
+        if not self.initialized:
+            raise RuntimeError(f"{self} must be trained or initialized before being used to forecast.")
+        if self.is_multi_output:
+            raise ValueError(f"Can't forecast with multiple outputs: {self.outputs}.")
+        check_timestep(x)
+
+        output_node = self.outputs[0]
+        for node in self.inputs:
+            # an input node may also receive data from other nodes, through feedback connections
+            n_feedback = sum(buffer.shape[1] for (_p, _d, c), buffer in self.feedback_buffers.items() if c == node)
+            expected_dim = node.input_dim - n_feedback
+            if not (x.shape[0] == output_node.output_dim == expected_dim):
+                raise ValueError(
+                    f"The input and output of the model must have the same dimension to forecast. {node} expects an "
+                    f"input of dimension {expected_dim}, the output dimension is {output_node.output_dim} and x is of "
+                    f"dimension {x.shape[0]}."
+                )
+
+        state = (self.feedback_buffers, {node: node.state for node in self.nodes})
+        x = jnp.asarray(x, dtype=output_node.state["out"].dtype)
+        # the length of the array sets the number of iterations
+        (new_buffers, new_state), result = call_compiled(self, "_forecast", state, x, jnp.empty((iters, 0)))
+
+        for node in new_state:
+            node.state = new_state[node]
+        self.feedback_buffers = new_buffers
+
+        return result
 
     def _learning_step(
         self,
