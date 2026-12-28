@@ -1,7 +1,8 @@
 # Licence: MIT License
 # Copyright: Xavier Hinaut (2018) <xavier.hinaut@inria.fr>
 
-from functools import partial
+import warnings
+from functools import lru_cache, partial
 from typing import Callable, Iterable, Literal, Optional, Union
 
 import jax
@@ -20,6 +21,44 @@ from ..type import (
     is_array,
     is_multiseries,
 )
+
+# Number of timesteps summed at once on GPU: summing by blocks reduces the accumulation of float32 rounding errors
+_BLOCK_LENGTH = 512
+
+
+def _sums(x: Timeseries, y: Timeseries):
+    """X^T X, X^T Y, and the sums of X and Y"""
+    return x.T @ x, x.T @ y, x.sum(axis=0), y.sum(axis=0)
+
+
+def _sums_by_blocks(x: Timeseries, y: Timeseries):
+    # the default precision on GPU is lower than float32
+    with jax.default_matmul_precision("float32"):
+        n_blocks = len(x) // _BLOCK_LENGTH
+        end = n_blocks * _BLOCK_LENGTH
+        blocks = [data[:end].reshape(n_blocks, _BLOCK_LENGTH, data.shape[-1]) for data in (x, y)]
+        total, _ = jax.lax.scan(
+            lambda total, block: (jax.tree.map(jnp.add, total, _sums(*block)), None),
+            _sums(x[end:], y[end:]),
+            blocks,
+        )
+    return total
+
+
+@lru_cache(maxsize=1)
+def _compiled_sums_by_blocks():
+    # By default, XLA takes several seconds to choose how to compute a matrix product, each time it is compiled for a new
+    # shape. These options directly select cuBLAS. They need jax >= 0.4.36.
+    options = {"xla_gpu_enable_triton_gemm": False, "xla_gpu_autotune_level": 0}
+    return jax.jit(_sums_by_blocks, compiler_options=options)
+
+
+def _sums_on_gpu(x: Timeseries, y: Timeseries):
+    return _compiled_sums_by_blocks()(x, y)
+
+
+def _is_float32_on_gpu(x) -> bool:
+    return isinstance(x, jax.Array) and x.dtype == jnp.float32 and all(d.platform == "gpu" for d in x.devices())
 
 
 class Ridge(ParallelNode):
@@ -200,6 +239,13 @@ class Ridge(ParallelNode):
             x = jnp.concatenate([x_ts[warmup:] for x_ts in x])
             y = jnp.concatenate([y_ts[warmup:] for y_ts in y])
             warmup = 0
+        elif is_multiseries(x):
+            x, y = filter_nan_targets(x, y)
+            if is_array(x) and is_array(y):
+                # the sums over all the timeseries are the sums over a single, long one
+                x = x[:, warmup:].reshape(-1, x.shape[-1])
+                y = y[:, warmup:].reshape(-1, y.shape[-1])
+                warmup = 0
         return super().fit(x, y, warmup=warmup, workers=workers)
 
     @property
@@ -209,17 +255,19 @@ class Ridge(ParallelNode):
     def worker(self, x: Timeseries, y: Timeseries):
         if self.solver != "normal":
             return x, y
-        if not isinstance(x, jax.core.Tracer):
-            # On the CPU, even if the data is on the GPU: XLA takes several seconds to compile (tune) this matrix product
-            # for each new shape, and its result is less accurate.
-            x = np.asarray(x)
-            y = np.asarray(y, dtype=np.result_type(x, np.float32))
-        x_sum = x.sum(axis=0)
-        y_sum = y.sum(axis=0)
         sample_size = x.shape[0]
-        XXT = x.T @ x
-        YXT = x.T @ y
-        return XXT, YXT, x_sum, y_sum, sample_size
+        if isinstance(x, jax.core.Tracer):
+            return *_sums(x, y), sample_size
+        # (if the lengths are different, NumPy raises the error)
+        if _is_float32_on_gpu(x) and len(x) == len(y):
+            try:
+                return *_sums_on_gpu(x, jnp.asarray(y, dtype=x.dtype)), sample_size
+            except (RuntimeError, TypeError, ValueError) as error:
+                # not enough memory, or options that this version of Jax doesn't have
+                warnings.warn(f"Ridge could not be trained on the GPU, using the CPU instead: {error}")
+        x = np.asarray(x)
+        y = np.asarray(y, dtype=np.result_type(x, np.float32))
+        return *_sums(x, y), sample_size
 
     def master(self, generator: Iterable):
         # "normal" centers the accumulated sums afterwards (X^T X - N mean mean^T): constant memory, but precision

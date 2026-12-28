@@ -94,12 +94,9 @@ from ..utils.model_utils import (
     check_unnamed_in_out,
     check_unnamed_trainable,
     data_from_buffer,
-    join_data,
-    map_input,
-    map_teacher,
-    mapping_iterator,
-    unfold_mapping,
 )
+from ..utils.model_utils import join_data as numpy_join_data
+from ..utils.model_utils import map_input, map_teacher, mapping_iterator, unfold_mapping
 from .node import Node, ParallelNode
 from .type import (
     FeedbackBuffers,
@@ -112,7 +109,7 @@ from .type import (
     get_data_dimension,
     is_multiseries,
 )
-from .utils import scan
+from .utils import join_data, scan
 
 # Model.fit processes timeseries by chunks when the activity of a node would take more memory than this, in bytes
 MAX_FIT_MEMORY = 2**29
@@ -574,7 +571,7 @@ class Model(NumpyModel):
                     new_buffer, data = data_from_buffer(buffer, result[p])
                     buffers[(p, _d, c)] = new_buffer
                     inputs.append(data)
-            node_input = join_data(*inputs)
+            node_input = join_data(*inputs) if isinstance(node, Node) else numpy_join_data(*inputs)
             if isinstance(node, NTrainableNode):
                 node_target = y_map.get(node, None)
                 if isinstance(node, NParallelNode):

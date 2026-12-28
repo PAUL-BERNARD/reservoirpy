@@ -1,10 +1,13 @@
 # Licence: MIT License
 # Copyright: Xavier Hinaut (2018) <xavier.hinaut@inria.fr>
 
-from typing import Callable, Optional, Union
+from typing import Callable, Optional, Sequence, Union
 
 import jax
+import jax.numpy as jnp
 import numpy as np
+
+from reservoirpy.type import NodeInput
 
 from ..utils.random import rand_generator
 
@@ -21,3 +24,12 @@ def scan(f: Callable, init, xs):
     # reduces this cost. Larger groups can take several seconds to compile. On CPU, it makes no difference.
     unroll = 4 if jax.default_backend() == "gpu" else 1
     return jax.lax.scan(f, init, xs, unroll=unroll)
+
+
+def join_data(*xs: NodeInput) -> NodeInput:
+    """Concatenate the inputs of a node along their features, without moving Jax arrays out of the GPU."""
+    if len(xs) == 1:
+        return xs[0]
+    if isinstance(xs[0], Sequence):
+        return [jnp.concatenate(elements, axis=-1) for elements in zip(*xs)]
+    return jnp.concatenate(xs, axis=-1)

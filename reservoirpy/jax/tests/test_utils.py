@@ -6,7 +6,8 @@ from numpy.testing import assert_allclose, assert_array_equal
 
 import reservoirpy as rpy
 import reservoirpy.jax as rjx
-from reservoirpy.jax.utils import scan
+from reservoirpy.jax.nodes import ridge as ridge_module
+from reservoirpy.jax.utils import join_data, scan
 from reservoirpy.utils.data_validation import filter_nan_targets
 
 
@@ -52,8 +53,54 @@ def test_ridge_integers(fit_bias):
         assert_allclose(node.Wout, [[1], [2], [3]], atol=1e-2)
 
 
-def test_ridge_worker_on_cpu():
-    x, y = jnp.ones((10, 3)), np.ones((10, 1))
-    XXT, YXT, *_ = rjx.nodes.Ridge(input_dim=3).worker(x, y)
+def test_ridge_worker_numpy():
+    XXT, YXT, *_ = rjx.nodes.Ridge(input_dim=3).worker(np.ones((10, 3), dtype=np.float32), np.ones((10, 1)))
     assert isinstance(XXT, np.ndarray) and isinstance(YXT, np.ndarray)
-    assert XXT.dtype == YXT.dtype == x.dtype
+    assert XXT.dtype == YXT.dtype == np.float32
+
+
+def test_join_data():
+    a, b = jnp.ones((5, 2)), np.zeros((5, 3))
+    assert join_data(a) is a
+    joined = join_data(a, b)
+    assert isinstance(joined, jax.Array)
+    assert_array_equal(joined, np.concatenate((a, b), axis=-1))
+    assert [j.shape for j in join_data([a, a[:2]], [b, b[:2]])] == [(5, 5), (2, 5)]
+
+
+@pytest.mark.parametrize("timesteps", [0, 1, 511, 512, 513, 2000])
+def test_ridge_sums_on_gpu(timesteps):
+    # also runs on CPU, where the GPU options are ignored
+    rng = np.random.default_rng(1)
+    x = rng.normal(size=(timesteps, 5)).astype(np.float32) + 1
+    y = rng.normal(size=(timesteps, 2)).astype(np.float32)
+    results = ridge_module._sums_by_blocks(x, y)
+    for result, expected in zip(results, (x.T @ x, x.T @ y, x.sum(axis=0), y.sum(axis=0))):
+        assert_allclose(result, expected, rtol=1e-4, atol=1e-2)
+
+
+def test_ridge_gpu_fallback(monkeypatch):
+    def out_of_memory(x, y):
+        raise RuntimeError("RESOURCE_EXHAUSTED")
+
+    x, y = np.random.default_rng(1).normal(size=(100, 3)), np.ones((100, 1))
+    expected = rjx.nodes.Ridge(1e-2).fit(jnp.asarray(x), y)
+    monkeypatch.setattr(ridge_module, "_is_float32_on_gpu", lambda x: True)
+    monkeypatch.setattr(ridge_module, "_sums_on_gpu", out_of_memory)
+    with pytest.warns(UserWarning, match="using the CPU"):
+        node = rjx.nodes.Ridge(1e-2).fit(jnp.asarray(x), y)
+    assert_allclose(node.Wout, expected.Wout, atol=1e-4)
+
+
+@pytest.mark.parametrize("warmup", [0, 7])
+@pytest.mark.parametrize("nan", [False, True])
+def test_ridge_3d_same_as_list(warmup, nan):
+    rng = np.random.default_rng(1)
+    x = rng.normal(size=(4, 50, 3))
+    y = x @ rng.normal(size=(3, 2)) + rng.normal(size=(4, 50, 2))
+    if nan:
+        y[1, 3] = np.nan
+    expected = rjx.nodes.Ridge(1e-2).fit(list(x), list(y), warmup=warmup)
+    node = rjx.nodes.Ridge(1e-2).fit(jnp.asarray(x), jnp.asarray(y), warmup=warmup)
+    assert_allclose(node.Wout, expected.Wout, atol=1e-4)
+    assert_allclose(node.bias, expected.bias, atol=1e-4)
