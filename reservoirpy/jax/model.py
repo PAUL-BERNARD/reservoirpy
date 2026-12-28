@@ -100,6 +100,7 @@ from .type import (
     FeedbackBuffers,
     ModelInput,
     ModelTimestep,
+    MultiTimeseries,
     NodeInput,
     State,
     Timeseries,
@@ -107,6 +108,7 @@ from .type import (
     get_data_dimension,
     is_multiseries,
 )
+from .utils import have_same_shape
 
 
 class Model(NumpyModel):
@@ -328,7 +330,8 @@ class Model(NumpyModel):
         def split(func):
             def step_func(state, x):
                 out = func(state, x)
-                return out, {node: node_state["out"] for node, node_state in out[1].items()}
+                # only the outputs: the activity of all the nodes may take a lot of memory
+                return out, {node: out[1][node]["out"] for node in self.outputs}
 
             return step_func
 
@@ -336,6 +339,15 @@ class Model(NumpyModel):
         (buffers, new_state), output_timeseries = jax.lax.scan(split(self._step), state, x)
 
         return (buffers, new_state), output_timeseries
+
+    def _run_batch(
+        self,
+        state: tuple[FeedbackBuffers, Mapping[Node, State]],
+        x: Mapping[Node, MultiTimeseries],
+    ) -> tuple[tuple[FeedbackBuffers, Mapping[Node, State]], Mapping[Node, MultiTimeseries]]:
+        """Run each timeseries of an array from the same initial state. Returns the final state of the last one."""
+        states, output_timeseries = jax.vmap(self._run, in_axes=(None, 0))(state, x)
+        return jax.tree_util.tree_map(lambda s: s[-1], states), output_timeseries
 
     def run(self, x: Optional[ModelInput] = None, iters: Optional[int] = None, workers: int = 1) -> ModelInput:
         """Run the Model on a sequence of data.
@@ -348,8 +360,9 @@ class Model(NumpyModel):
             If ``x`` is ``None``, a dimensionless timeseries of length ``iters``
             is used instead.
         workers : int, default to 1
-            Number of workers used for parallelization. If set to -1, all available
-            workers (threads or processes) are used.
+            Number of workers used for parallelization, for timeseries of different lengths. If set to -1, all
+            available workers are used. Has no effect on timeseries of the same length: they are always run together
+            in a single vectorized operation.
 
         Returns
         -------
@@ -368,7 +381,16 @@ class Model(NumpyModel):
 
         previous_states = {node: node.state for node in self.nodes}
         previous_buffers = self.feedback_buffers
-        if is_multiseries(x_mapping):
+        if is_multiseries(x_mapping) and all(have_same_shape(series) for series in x_mapping.values()):
+            unfold_mapping(x_mapping)  # raises an error if the number of timeseries is not the same for each node
+            x_batch = {node: jnp.asarray(series) for node, series in x_mapping.items()}
+            (new_buffers, new_state), result = call_compiled(
+                self, "_run_batch", (previous_buffers, previous_states), x_batch
+            )
+            if any(isinstance(series, Sequence) for series in x_mapping.values()):
+                result = {node: list(series) for node, series in result.items()}
+
+        elif is_multiseries(x_mapping):
             result: dict[Node, list[Timeseries]] = defaultdict(list)
             iterable_x = unfold_mapping(x_mapping)
 

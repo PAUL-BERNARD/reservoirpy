@@ -89,6 +89,7 @@ from ..utils.data_validation import (
     filter_nan_targets,
 )
 from ._compile import call_compiled
+from .utils import have_same_shape
 
 
 class Node(NNode, ABC):
@@ -178,7 +179,7 @@ class Node(NNode, ABC):
 
     def _run_batch(self, state: State, x: MultiTimeseries) -> tuple[State, MultiTimeseries]:
         """Run each timeseries of an array from the same initial state. Returns the final state of each of them."""
-        return jax.lax.map(partial(self._run, state), x)
+        return jax.vmap(self._run, in_axes=(None, 0))(state, x)
 
     def run(self, x: Optional[NodeInput] = None, iters: Optional[int] = None, workers=1) -> NodeInput:
         """Run the Node on a sequence of data.
@@ -195,8 +196,8 @@ class Node(NNode, ABC):
             If ``x`` is ``None``, a dimensionless timeseries of length ``iters``
             is used instead.
         workers : int, default to 1
-            Number of workers used for parallelization. If set to -1, all available
-            workers (threads or processes) are used.
+            Has no effect: timeseries of the same length are always run together in
+            a single vectorized operation, and the others one after the other.
 
         Returns
         -------
@@ -214,12 +215,12 @@ class Node(NNode, ABC):
         initial_state = self.state
 
         if is_multiseries(x):
-            if isinstance(x, Sequence):
+            if isinstance(x, Sequence) and not have_same_shape(x):
                 output = [call_compiled(self, "_run", initial_state, x_series) for x_series in x]
                 states, result = zip(*output)
                 final_state = states[-1]
             else:
-                states, result = call_compiled(self, "_run_batch", initial_state, x)
+                states, result = call_compiled(self, "_run_batch", initial_state, jnp.asarray(x))
                 # take the final state from the last timeseries run
                 final_state = {key: val[-1] for key, val in states.items()}
 
