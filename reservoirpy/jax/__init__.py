@@ -23,6 +23,7 @@ See :doc:`/user_guide/jax_backend` for an introduction.
 
    reservoirpy.jax.nodes
    reservoirpy.jax.mat_gen
+   reservoirpy.jax.sparse
    reservoirpy.jax.activationsfunc
    reservoirpy.jax.node
    reservoirpy.jax.model
@@ -32,7 +33,7 @@ See :doc:`/user_guide/jax_backend` for an introduction.
 # Licence: MIT License
 # Copyright: Xavier Hinaut (2018) <xavier.hinaut@inria.fr>
 
-from . import activationsfunc, mat_gen, nodes, type, utils
+from . import activationsfunc, mat_gen, nodes, sparse, type, utils
 from .esn import ESN
 from .model import Model
 from .node import Node
@@ -44,6 +45,7 @@ __all__ = [
     # "hyper",  # NOT PLANNED
     # "datasets",  # NOT PLANNED
     "nodes",
+    "sparse",
     "Node",
     "Model",
     "ESN",

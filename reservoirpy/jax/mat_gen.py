@@ -5,7 +5,7 @@ Jax weights initialization (:mod:`reservoirpy.jax.mat_gen`)
 
 Jax versions of the :mod:`reservoirpy.mat_gen` initializers: the matrices are
 generated as in :mod:`reservoirpy.mat_gen`, then converted to a
-:py:class:`jax.Array`, or to a :py:class:`jax.experimental.sparse.BCOO` array
+:py:class:`jax.Array`, or to a :py:class:`~reservoirpy.jax.sparse.ELL` array
 when sparse. ``random_sparse`` and ``fast_spectral_initialization`` have no
 Jax version.
 
@@ -32,9 +32,9 @@ Jax version.
 
 import jax.numpy as jnp
 import scipy.sparse
-from jax.experimental import sparse as jsparse
 
 from .. import mat_gen
+from .sparse import ELL
 
 
 class JaxInitializer(mat_gen.Initializer):
@@ -42,7 +42,7 @@ class JaxInitializer(mat_gen.Initializer):
 
     This inherits from the regular numpy/scipy Initializer class.
     The only difference is that the resulting array is converted to Jax
-    (a regular :py:class:`jax.Array` or a :py:class:`jax.experimental.sparse.BCOO` array).
+    (a regular :py:class:`jax.Array` or a :py:class:`~reservoirpy.jax.sparse.ELL` array).
     """
 
     def __call__(self, *shape, **kwargs):
@@ -54,7 +54,7 @@ class JaxInitializer(mat_gen.Initializer):
         # Initialized, call_result is a sparse or dense array to convert to Jax
         else:
             if scipy.sparse.issparse(call_result):
-                return jsparse.BCOO.from_scipy_sparse(call_result)
+                return ELL.from_scipy_sparse(call_result)
             else:
                 return jnp.array(call_result)
 
