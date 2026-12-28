@@ -88,7 +88,7 @@ from ..utils.data_validation import (
     check_timestep,
     filter_nan_targets,
 )
-from ._compile import call_compiled
+from ._compile import NotCompilable, call_compiled, scan_learning
 
 
 class Node(NNode, ABC):
@@ -422,6 +422,10 @@ class OnlineNode(NOnlineNode, TrainableNode, ABC):
     def _learning_step(self, x: Timestep, y: Optional[Timestep]) -> Timestep:
         ...  # pragma: no cover
 
+    def _scan_learning_step(self, _carry: None, xy: tuple[Timestep, Optional[Timestep]]) -> tuple[None, Timestep]:
+        """_learning_step, in the form expected by scan_learning"""
+        return None, self._learning_step(*xy)
+
     def partial_fit(self, x: Timeseries, y: Optional[Timeseries]) -> Timeseries:
         """Fit the Node in an online fashion.
 
@@ -449,19 +453,13 @@ class OnlineNode(NOnlineNode, TrainableNode, ABC):
         if not self.initialized:
             self.initialize(x, y)
 
-        n_timesteps = x.shape[-2]
-        y_pred = jnp.empty((n_timesteps, self.output_dim))
-        if y is not None:
-            for i, (x_, y_) in enumerate(zip(x, y)):
-                y_pred_ = self._learning_step(x_, y_)
-                # TODO: find a better way if necessary
-                y_pred = y_pred.at[i].set(y_pred_)
-        else:
-            for i, x_ in enumerate(x):
-                y_pred_ = self._learning_step(x_, None)
-                y_pred = y_pred.at[i].set(y_pred_)
+        try:
+            _, y_pred = scan_learning(self, "_scan_learning_step", None, (x, y))
+        except NotCompilable:
+            ys = [None] * len(x) if y is None else y
+            y_pred = jnp.stack([self._learning_step(x_, y_) for x_, y_ in zip(x, ys)])
 
-        self.state = {"out": y_pred_}
+        self.state = {"out": y_pred[-1]}
         return y_pred
 
     def fit(self, x: NodeInput, y: Optional[NodeInput] = None, warmup: int = 0) -> "OnlineNode":

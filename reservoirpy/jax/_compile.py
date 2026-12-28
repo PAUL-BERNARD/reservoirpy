@@ -151,3 +151,57 @@ def call_compiled(obj, method: str, *args):
     nodes = getattr(obj, "nodes", ())
     result = _call(blueprint, method, arrays, _swap_nodes(args, {node: _node_ref(i) for i, node in enumerate(nodes)}))
     return _swap_nodes(result, {_node_ref(i): node for i, node in enumerate(nodes)})
+
+
+class NotCompilable(Exception):
+    """Raised when a learning method can't be compiled."""
+
+
+@partial(jax.jit, static_argnums=(0, 1))
+def _scan_learning(blueprint: Blueprint, method: str, arrays: tuple, carry: Any, xs: Any):
+    def step(arrays_and_carry, x):
+        arrays, carry = arrays_and_carry
+        # A new object for each timestep: the method can freely assign new arrays to its attributes, which are
+        # collected and given to the next timestep.
+        obj = blueprint.build(arrays)
+        nodes = getattr(obj, "nodes", ())
+        refs_to_nodes = {_node_ref(i): node for i, node in enumerate(nodes)}
+        carry, output = getattr(obj, method)(*_swap_nodes((carry, x), refs_to_nodes))
+        new_blueprint, new_arrays = split(obj)
+        if new_blueprint != blueprint:
+            raise NotCompilable("An attribute which is not an array has been modified.")
+        nodes_to_refs = {node: ref for ref, node in refs_to_nodes.items()}
+        return (new_arrays, _swap_nodes(carry, nodes_to_refs)), _swap_nodes(output, nodes_to_refs)
+
+    return jax.lax.scan(step, (arrays, carry), xs)
+
+
+def scan_learning(obj, method: str, carry: Any, xs: Any) -> tuple[Any, Any]:
+    """Compiled version of the following loop, where ``method`` can assign new arrays to the attributes of ``obj``
+    (or of its nodes):
+
+    .. code-block:: python
+
+        for i, x in enumerate(xs):
+            carry, outputs[i] = getattr(obj, method)(carry, x)
+
+    Raises ``NotCompilable``, and leaves ``obj`` unchanged, if the method uses operations that are not supported by Jax
+    or modifies something else than arrays.
+    """
+    blueprint, arrays = split(obj)
+    nodes = getattr(obj, "nodes", ())
+    nodes_to_refs = {node: _node_ref(i) for i, node in enumerate(nodes)}
+    refs_to_nodes = {ref: node for node, ref in nodes_to_refs.items()}
+    try:
+        (arrays, carry), outputs = _scan_learning(blueprint, method, arrays, *_swap_nodes((carry, xs), nodes_to_refs))
+    # TypeError: includes the errors raised when using the values of arrays, and when their type or shape changes
+    except (TypeError, jax.errors.JAXTypeError, jax.errors.JAXIndexError) as error:
+        raise NotCompilable(str(error)) from error
+
+    trained = blueprint.build(arrays)
+    if nodes:
+        for node, trained_node in zip(nodes, trained.nodes):
+            vars(node).update(vars(trained_node))
+    else:
+        vars(obj).update(vars(trained))
+    return _swap_nodes((carry, outputs), refs_to_nodes)

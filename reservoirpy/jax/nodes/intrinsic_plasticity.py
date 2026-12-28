@@ -11,6 +11,7 @@ from numpy.random import Generator
 from reservoirpy.utils.data_validation import check_node_input, filter_nan_targets
 
 from ...type import is_array, is_multiseries
+from .._compile import scan_learning
 from ..activationsfunc import get_function
 from ..mat_gen import bernoulli, uniform
 from ..node import TrainableNode
@@ -329,13 +330,19 @@ class IPReservoir(TrainableNode):
         return self
 
     def partial_fit(self, x: Timeseries):
-        for u in x:
-            post_state = self.step(u)
-            pre_state = self.state["internal"]
+        if not self.initialized:
+            self.initialize(x)
 
-            delta_a, delta_b = self.gradient(x=pre_state.T, y=post_state.T, a=self.a)
-            self.a += self.learning_rate * delta_a
-            self.b += self.learning_rate * delta_b
+        self.state, _ = scan_learning(self, "_plasticity_step", self.state, x)
+
+    def _plasticity_step(self, state: State, x: Timestep) -> tuple[State, None]:
+        new_state = self._step(state, x)
+
+        delta_a, delta_b = self.gradient(x=new_state["internal"], y=new_state["out"], a=self.a)
+        self.a += self.learning_rate * delta_a
+        self.b += self.learning_rate * delta_b
+
+        return new_state, None
 
     def gaussian_gradients(x, y, a, mu, sigma):
         """KL loss gradients of neurons with tanh activation (~ Normal(mu, sigma))."""

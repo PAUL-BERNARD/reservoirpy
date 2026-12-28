@@ -94,7 +94,7 @@ from ..utils.model_utils import (
     mapping_iterator,
     unfold_mapping,
 )
-from ._compile import call_compiled
+from ._compile import NotCompilable, call_compiled, scan_learning
 from .node import Node
 from .type import (
     FeedbackBuffers,
@@ -430,21 +430,31 @@ class Model(NumpyModel):
             inputs = []
             if node in x:
                 inputs.append(x[node])
-            inputs += [buffer[-1] for (_p, _d, c), buffer in buffers.items() if c == node]
+            # same order as in _step
             inputs += [new_state[parent]["out"] for parent in self.parents[node]]
-            node_input = np.concatenate(inputs, axis=-1)
+            inputs += [buffer[-1] for (_p, _d, c), buffer in buffers.items() if c == node]
+            node_input = jnp.concatenate(inputs, axis=-1)
             if isinstance(node, NOnlineNode):
                 node_target = y.get(node, None)
                 new_state[node] = {"out": node._learning_step(node_input, node_target)}
             else:
                 new_state[node] = node._step(node_states[node], node_input)
 
-        new_buffers = {edge: buffer.copy() for edge, buffer in buffers.items()}
-        for (p, d, c), buffer in new_buffers.items():
-            buffer[-1] = new_state[p]["out"]
-            new_buffers[(p, d, c)] = np.roll(buffer, 1, axis=0)
+        new_buffers = {}
+        for (p, d, c), buffer in buffers.items():
+            new_buffer = buffer.at[-1].set(new_state[p]["out"])
+            new_buffers[(p, d, c)] = jnp.roll(new_buffer, 1, axis=0)
 
         return new_buffers, new_state
+
+    def _scan_learning_step(
+        self,
+        state: tuple[FeedbackBuffers, dict[Node, State]],
+        xy: tuple[dict[Node, Timestep], dict[Node, Timestep]],
+    ) -> tuple[tuple[FeedbackBuffers, dict[Node, State]], dict[Node, Timestep]]:
+        """_learning_step, in the form expected by scan_learning"""
+        new_state = self._learning_step(state, *xy)
+        return new_state, {node: new_state[1][node]["out"] for node in self.outputs}
 
     def partial_fit(
         self,
@@ -483,17 +493,20 @@ class Model(NumpyModel):
         x_ = map_input(self, x)
         y_ = map_teacher(self, y)
 
-        n_timesteps = x_[list(x_.keys())[0]].shape[0]
-        output_timeseries: dict[Node, Timeseries] = {
-            node: np.zeros((n_timesteps, node.output_dim)) for node in self.nodes
+        # an online node only outputs its prediction: its other state variables, if any, are not updated by the training
+        states = {
+            node: {"out": node.state["out"]} if isinstance(node, NOnlineNode) else node.state for node in self.nodes
         }
-
-        states = {node: node.state for node in self.nodes}
-        buffers = self.feedback_buffers
-        for i, (x_timestep, y_timestep) in enumerate(mapping_iterator(x_, y_)):
-            buffers, states = self._learning_step((buffers, states), x_timestep, y_timestep)
-            for node in self.nodes:
-                output_timeseries[node][i] = states[node]["out"]
+        state = (self.feedback_buffers, states)
+        try:
+            (buffers, states), output_timeseries = scan_learning(self, "_scan_learning_step", state, (x_, y_))
+        except NotCompilable:
+            outputs = []
+            for xy in mapping_iterator(x_, y_):
+                state, output = self._scan_learning_step(state, xy)
+                outputs.append(output)
+            buffers, states = state
+            output_timeseries = {node: jnp.stack([output[node] for output in outputs]) for node in self.outputs}
 
         for node in states:
             node.state = states[node]
@@ -584,7 +597,7 @@ class Model(NumpyModel):
         """
         previous_node_states = {node: node.reset() for node in self.nodes}
         previous_buffers = self.feedback_buffers
-        self.feedback_buffers = {k: np.zeros(v.shape) for k, v in self.feedback_buffers.items()}
+        self.feedback_buffers = {k: jnp.zeros(v.shape) for k, v in self.feedback_buffers.items()}
 
         return previous_node_states, previous_buffers
 
